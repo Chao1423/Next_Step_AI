@@ -277,6 +277,9 @@ export const getGovernanceStatus = (
 export const performClustering = (clients: Client[], transactions: Transaction[], products: Product[]): Map<string, ClusterInfo> => {
     // (Implementation unchanged for brevity, reusing existing valid logic)
     // ... [Same K-Means Logic as previous version] ...
+    const result = new Map<string, ClusterInfo>();
+    if (clients.length === 0) return result;
+
     const refDate = getReferenceDate(transactions);
     
     interface ClientFeatures { clientId: string; recencyNorm: number; freqNorm: number; priceNorm: number; gender: number; }
@@ -290,9 +293,15 @@ export const performClustering = (clients: Client[], transactions: Transaction[]
             gender: c.ClientGender === 'F' ? 1 : 0
         };
     });
-    const k = 4;
+    if (features.length === 0) return result;
+
+    const k = 5;
     features.sort((a,b) => a.clientId.localeCompare(b.clientId));
-    let centroids = [features[0], features[Math.floor(features.length * 0.25)], features[Math.floor(features.length * 0.5)], features[Math.floor(features.length * 0.75)]].map(f => ({...f})); 
+    const seedPositions = Array.from({ length: k }, (_, i) => {
+        if (features.length === 1) return 0;
+        return Math.floor((i * (features.length - 1)) / (k - 1));
+    });
+    let centroids = seedPositions.map((pos) => ({ ...features[pos] }));
     const assignments = new Map<string, { cluster: number, dist: number }>();
     for(let iter=0; iter<5; iter++) {
         features.forEach(f => {
@@ -322,13 +331,15 @@ export const performClustering = (clients: Client[], transactions: Transaction[]
         else label = "Mid-Tier / Mixed";
         return { label, ...c };
     });
-    const result = new Map<string, ClusterInfo>();
     const clusterStats = Array(k).fill(0).map(() => ({ size: 0, topCatCounts: {} as Record<string,number>, avgRec: 0, avgSpd: 0 }));
+    const clientById = new Map(clients.map((c) => [c.ClientID, c]));
     features.forEach(f => {
         const assign = assignments.get(f.clientId)!;
         const stats = clusterStats[assign.cluster];
         stats.size++; stats.avgRec += (365 - f.recencyNorm * 365); stats.avgSpd += (f.priceNorm * 200);
-        const cStats = getClientStats(clients.find(c=>c.ClientID===f.clientId)!, transactions, products, refDate);
+        const client = clientById.get(f.clientId);
+        if (!client) return;
+        const cStats = getClientStats(client, transactions, products, refDate);
         if(cStats.favoriteCategory) { stats.topCatCounts[cStats.favoriteCategory] = (stats.topCatCounts[cStats.favoriteCategory]||0)+1; }
     });
     features.forEach(f => {

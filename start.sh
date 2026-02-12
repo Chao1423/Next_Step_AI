@@ -29,7 +29,7 @@ echo "Starting backend on http://127.0.0.1:8000 ..."
 (
   cd "$BACKEND_DIR"
   source .venv/bin/activate
-  python -m uvicorn app.main:app --reload
+  python -m uvicorn app.main:app --reload --reload-dir app --reload-exclude '.venv/**' --reload-exclude '**/.venv/**' --reload-exclude '**/site-packages/**'
 ) &
 BACKEND_PID=$!
 

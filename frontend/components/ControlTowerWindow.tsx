@@ -1,5 +1,5 @@
 
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState } from 'react';
 import { 
     Client, Stock, DerivedClientStats, Recommendation, 
     AppEvent, CounterfactualState, GovernanceState, Country, Transaction, RecoMode, ClusterInfo, ProductCategory, StrategyLabel
@@ -10,8 +10,8 @@ import {
     Clock, Tag, Globe, Zap, Image as ImageIcon, X, Calendar, DollarSign, Battery
 } from 'lucide-react';
 import { 
-    getGovernanceStatus, checkStock, getSegmentTimeSeries, performClustering, 
-    getAffinityMatrix, getNextPurchasePrediction, getCumulativeGain 
+    getGovernanceStatus, checkStock, getSegmentTimeSeries, 
+    getAffinityMatrix, getNextPurchasePrediction, getCumulativeGain
 } from '../services/engine';
 import { 
     BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell, 
@@ -36,6 +36,7 @@ interface ControlTowerProps {
     stocks: Stock[];
     transactions: Transaction[]; 
     products: any[]; 
+    clusterMap?: Map<string, ClusterInfo>;
 }
 
 const PREVIEW_IMAGE_BASE = "https://picsum.photos/seed";
@@ -59,7 +60,7 @@ const StrategyBadge: React.FC<{ label: StrategyLabel }> = ({ label }) => {
 export const ControlTowerWindow: React.FC<ControlTowerProps> = ({
     clients, selectedClient, setSelectedClient, clientStats, recommendations,
     counterfactuals, setCounterfactuals, governance, setGovernance, events, onDeploy,
-    similarClients, recoMode, setRecoMode, stocks, transactions, products
+    similarClients, recoMode, setRecoMode, stocks, transactions, products, clusterMap: clusterMapProp
 }) => {
     const countryOptions = useMemo(() => {
         const countrySet = new Set(clients.map((c) => c.ClientCountry));
@@ -69,18 +70,10 @@ export const ControlTowerWindow: React.FC<ControlTowerProps> = ({
     // --- Local State ---
     const [searchTerm, setSearchTerm] = useState("");
     const [previewRec, setPreviewRec] = useState<Recommendation | null>(null);
-    const [clusterMap, setClusterMap] = useState<Map<string, ClusterInfo>>(new Map());
-
-    // --- On Load Logic ---
-    useEffect(() => {
-        if(clients.length > 0 && transactions.length > 0) {
-            setClusterMap(performClustering(clients, transactions, products));
-        }
-    }, [clients, transactions, products]);
+    const clusterMap = clusterMapProp ?? new Map<string, ClusterInfo>();
 
     // --- Computed Analytics ---
     const currentCluster = selectedClient ? clusterMap.get(selectedClient.ClientID) : null;
-    const isColdStart = (clientStats?.frequency90d || 0) < 2 && (!clientStats?.lastPurchaseDate);
     
     const segmentData = useMemo(() => {
         if (!selectedClient) return null;
@@ -93,12 +86,73 @@ export const ControlTowerWindow: React.FC<ControlTowerProps> = ({
         return getSegmentTimeSeries(scopeType, scopeValue, selectedClient.ClientCountry, transactions, clients, products, clusterMap);
     }, [selectedClient, transactions, clients, products, recoMode, currentCluster]);
 
-    const affinityData = useMemo(() => getAffinityMatrix(transactions, products), [transactions, products]);
+    const affinityScope = useMemo(() => {
+        if (!selectedClient) {
+            return { label: 'Global', clientIds: null as Set<string> | null };
+        }
+
+        if (recoMode === 'CLUSTER' && currentCluster) {
+            const clientIds = new Set(
+                clients
+                    .filter((c) => c.ClientCountry === selectedClient.ClientCountry && clusterMap.get(c.ClientID)?.clusterId === currentCluster.clusterId)
+                    .map((c) => c.ClientID)
+            );
+            clientIds.add(selectedClient.ClientID);
+            return { label: `Cluster ${currentCluster.clusterId + 1}`, clientIds };
+        }
+
+        if (recoMode === 'SEGMENT') {
+            const clientIds = new Set(
+                clients
+                    .filter((c) => c.ClientCountry === selectedClient.ClientCountry && c.ClientSegment === selectedClient.ClientSegment)
+                    .map((c) => c.ClientID)
+            );
+            clientIds.add(selectedClient.ClientID);
+            return { label: `${selectedClient.ClientSegment} (${selectedClient.ClientCountry})`, clientIds };
+        }
+
+        const clientIds = new Set([selectedClient.ClientID, ...similarClients.map((c) => c.ClientID)]);
+        return { label: 'Personalized', clientIds };
+    }, [selectedClient, recoMode, currentCluster, clients, clusterMap, similarClients]);
+
+    const affinityTransactions = useMemo(() => {
+        if (!affinityScope.clientIds) return transactions;
+        const filtered = transactions.filter((t) => affinityScope.clientIds?.has(t.ClientID));
+        return filtered.length > 0 ? filtered : transactions;
+    }, [transactions, affinityScope]);
+
+    const affinityData = useMemo(() => getAffinityMatrix(affinityTransactions, products), [affinityTransactions, products]);
     
     const prediction = useMemo(() => selectedClient ? getNextPurchasePrediction(selectedClient, transactions) : null, [selectedClient, transactions]);
     
     // Profit-Qini Curve
-    const qiniData = useMemo(() => getCumulativeGain(clients, events), [clients, events]);
+    const qiniData = useMemo(() => {
+        const ranked = recommendations
+            .filter((r) => !r.isGhost)
+            .sort((a, b) => b.expectedUplift - a.expectedUplift)
+            .slice(0, 10)
+            .map((r) => Math.max(0, r.expectedUplift));
+
+        if (!selectedClient || ranked.length === 0) {
+            return getCumulativeGain(clients, events);
+        }
+
+        const total = ranked.reduce((sum, v) => sum + v, 0);
+        const steps = Array.from({ length: 11 }, (_, i) => i * 10);
+        if (total <= 0) return steps.map((pct) => ({ name: `${pct}%`, model: 0, random: 0 }));
+
+        return steps.map((pct) => {
+            const fraction = pct / 100;
+            const take = Math.ceil(ranked.length * fraction);
+            const model = ranked.slice(0, take).reduce((sum, v) => sum + v, 0);
+            const random = total * fraction;
+            return {
+                name: `${pct}%`,
+                model: Number(model.toFixed(2)),
+                random: Number(random.toFixed(2))
+            };
+        });
+    }, [selectedClient, recommendations, clients, events]);
 
     // --- Filtered Client List ---
     const filteredClients = clients.filter(c => 
@@ -484,9 +538,12 @@ export const ControlTowerWindow: React.FC<ControlTowerProps> = ({
                 
                 {/* Chart 2: Profit-Qini Curve */}
                 <div className="bg-white rounded-lg border border-slate-200 shadow-sm p-4 h-52">
-                    <h4 className="font-bold text-xs text-slate-700 uppercase mb-2 flex items-center gap-2">
+                    <h4 className="font-bold text-xs text-slate-700 uppercase flex items-center gap-2">
                         <TrendingUp size={12}/> Target Efficiency: Profit-Qini
                     </h4>
+                    <p className="text-[9px] text-slate-400 mb-2">
+                        {selectedClient ? `Scope: selected recommendation stack for ${selectedClient.ClientID}` : 'Scope: global benchmark'}
+                    </p>
                     <ResponsiveContainer width="100%" height="100%">
                         <LineChart data={qiniData}>
                             <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false}/>
@@ -502,9 +559,10 @@ export const ControlTowerWindow: React.FC<ControlTowerProps> = ({
 
                 {/* Chart 3: Affinity Heatmap (Context) */}
                 <div className="bg-white rounded-lg border border-slate-200 shadow-sm p-4 h-48">
-                    <h4 className="font-bold text-xs text-slate-700 uppercase mb-2 flex items-center gap-2">
-                        <Layers size={12}/> Global Category Affinity
+                    <h4 className="font-bold text-xs text-slate-700 uppercase flex items-center gap-2">
+                        <Layers size={12}/> Category Affinity
                     </h4>
+                    <p className="text-[9px] text-slate-400 mb-2">Scope: {affinityScope.label}</p>
                     <ResponsiveContainer width="100%" height="100%">
                         <ScatterChart margin={{ top: 10, right: 10, bottom: 10, left: 10 }}>
                             <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9"/>

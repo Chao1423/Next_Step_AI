@@ -81,7 +81,7 @@ const BrowserFrame: React.FC<{ children: React.ReactNode }> = ({ children }) => 
                 <div className="w-2.5 h-2.5 rounded-full bg-green-400"></div>
             </div>
             <div className="flex-1 bg-white border border-slate-200 rounded h-6 mx-4 text-[10px] flex items-center px-2 text-slate-400">
-                <Lock size={8} className="mr-1"/> secure.retail-ai.com/shop
+                <Lock size={8} className="mr-1"/> secure.nextplay-ai.com/shop
             </div>
         </div>
         <div className="flex-1 overflow-y-auto relative bg-white">
@@ -111,7 +111,7 @@ const PushPreview: React.FC<{ item: { product: Product, isFallback: boolean } }>
             <div className="flex justify-between items-start mb-2">
                 <div className="flex items-center gap-2">
                     <div className="w-5 h-5 bg-black rounded-md flex items-center justify-center text-white text-[10px] font-bold">R</div>
-                    <span className="text-xs font-bold text-slate-800">Retail AI</span>
+                    <span className="text-xs font-bold text-slate-800">NextPlay AI</span>
                 </div>
                 <span className="text-[10px] text-slate-500">Now</span>
             </div>
@@ -151,7 +151,7 @@ const EmailPreview: React.FC<{ item: { product: Product, isFallback: boolean } }
         <div className="border-b border-slate-100 p-4">
             <h2 className="font-bold text-lg text-slate-900 mb-1">Your next favorite gear is here.</h2>
             <div className="text-xs text-slate-500 flex gap-2">
-                <span>From: <strong>Retail AI</strong></span>
+                <span>From: <strong>NextPlay AI</strong></span>
                 <span>•</span>
                 <span>To: <strong>You</strong></span>
             </div>
@@ -200,7 +200,7 @@ const WebPreview: React.FC<{ items: ({ product: Product, isFallback: boolean } |
     <div className="font-sans">
         {/* Fake Nav */}
         <div className="border-b border-slate-100 p-4 flex justify-between items-center sticky top-0 bg-white/95 backdrop-blur z-20">
-            <span className="font-bold text-lg tracking-tight text-slate-900">RETAIL<span className="text-blue-600">AI</span></span>
+            <span className="font-bold text-lg tracking-tight text-slate-900">NEXTPLAY<span className="text-blue-600"> AI</span></span>
             <div className="flex gap-4 text-xs font-bold text-slate-500">
                 <span>New</span><span>Men</span><span>Women</span><span>Sale</span>
             </div>
@@ -287,13 +287,20 @@ export const SimulationWindow: React.FC<SimulationProps> = ({
     // 1. Single source of truth for channel
     const [selectedChannel, setSelectedChannel] = useState<Channel>('email');
 
+    const orderedRecommendations = useMemo(() => {
+        if (!recommendation) return recommendations;
+        const selectedProductId = recommendation.product.ProductID;
+        const remaining = recommendations.filter((rec) => rec.product.ProductID !== selectedProductId);
+        return [recommendation, ...remaining];
+    }, [recommendation, recommendations]);
+
     // 2. Deterministic Display Logic
     const displayProducts = useMemo(() => {
         const topN = channelTopN(selectedChannel);
         const slots: ({ product: Product, isFallback: boolean } | null)[] = [];
         
         // Loop through recommendations strictly by rank
-        for (const rec of recommendations) {
+        for (const rec of orderedRecommendations) {
             if (slots.length >= topN) break;
             
             // Logic: In Stock -> Fallback -> Skip
@@ -311,7 +318,7 @@ export const SimulationWindow: React.FC<SimulationProps> = ({
         }
 
         return slots;
-    }, [selectedChannel, recommendations]);
+    }, [selectedChannel, orderedRecommendations]);
 
     // Derived state for Action Panel & Metrics
     const effectiveItem = displayProducts.length > 0 ? displayProducts[0] : null;

@@ -167,8 +167,17 @@ def repair_transactions_if_truncated(session: Session) -> int:
     if tx_count == 0 or not TRANSACTIONS_CSV.exists():
         return 0
 
-    expected_rows_env = int(os.getenv("TRANSACTIONS_EXPECTED_ROWS", "0") or "0")
-    expected_rows = expected_rows_env if expected_rows_env > 0 else _count_csv_data_rows(TRANSACTIONS_CSV)
+    # Do not scan large CSV files at startup; only run this repair when expected row
+    # count is explicitly configured.
+    raw_expected_rows = os.getenv("TRANSACTIONS_EXPECTED_ROWS")
+    if not raw_expected_rows:
+        return 0
+
+    try:
+        expected_rows = int(raw_expected_rows)
+    except (TypeError, ValueError):
+        return 0
+
     if expected_rows <= 0 or tx_count >= expected_rows:
         return 0
 

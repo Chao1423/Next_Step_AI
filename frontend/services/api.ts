@@ -35,16 +35,23 @@ export interface AnalysisChartsResponse {
   segment: string;
   country_options: string[];
   segment_options: string[];
-  qini_curve: Array<{ name: string; model: number; random: number }>;
-  seasonality: Array<{ name: string; value: number }>;
-  stockout_rate: Array<{ name: string; rate: number }>;
-  ai_drivers: Array<{ name: string; value: number }>;
-  strategic_client_potential: Array<{ name: string; count: number; fill: string }>;
-  repurchase_cycle: Array<{ name: string; count: number }>;
-  category_transition: {
+  revenue_concentration: Array<{ name: string; share_pct: number; cumulative_pct: number }>;
+  repurchase_timing: Array<{ name: string; count: number }>;
+  loyalty_churn_balance: Array<{ name: string; count: number }>;
+  category_preference: Array<{ name: string; revenue: number; transactions: number; share_pct: number }>;
+  next_purchase_transition: {
     categories: string[];
     matrix: Array<{ from: string; to: string; prob: number }>;
   };
+  stock_impact_conversion: Array<{
+    name: string;
+    sku_count: number;
+    tx_count: number;
+    buyers_per_sku: number;
+    tx_share_pct: number;
+  }>;
+  value_risk_opportunity: Array<{ name: string; value: number }>;
+  action_insight: string;
 }
 
 export async function fetchControlTowerData(

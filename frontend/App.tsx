@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { 
   Client, Product, Stock, Transaction, AppEvent, Country, 
-  CounterfactualState, GovernanceState, Recommendation, Channel, RecoMode
+  CounterfactualState, GovernanceState, Recommendation, Channel, RecoMode, ClusterInfo
 } from './types';
 import { fetchControlTowerData } from './services/api';
 import { 
@@ -23,7 +23,9 @@ export default function App() {
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [loadingMessage, setLoadingMessage] = useState('Initializing...');
   const [lastSync, setLastSync] = useState('');
+  const [clusterMap, setClusterMap] = useState<Map<string, ClusterInfo> | undefined>(undefined);
 
   // --- UI State ---
   const [activeTab, setActiveTab] = useState<'ANALYSIS' | 'TOWER' | 'SIMULATION'>('ANALYSIS');
@@ -55,8 +57,16 @@ export default function App() {
 
   // --- Initialization ---
   const loadData = useCallback(async (signal?: AbortSignal) => {
+    const startedAt = performance.now();
     try {
+      setLoadingMessage('Fetching control tower data...');
       const response = await fetchControlTowerData(signal, 80, 8000);
+      console.info('[loadData] API response received', {
+        clients: response.clients.length,
+        products: response.products.length,
+        stocks: response.stocks.length,
+        transactions: response.transactions.length,
+      });
       setData(response);
       if (!selectedClient && response.clients.length > 0) {
         setSelectedClient(response.clients[0]);
@@ -68,11 +78,13 @@ export default function App() {
         }
       }
       setLastSync(new Date().toLocaleTimeString());
+      setLoadingMessage('Preparing dashboard...');
       setError('');
     } catch (err) {
       if (signal?.aborted) return;
       setError('Failed to load backend dashboard data. Confirm FastAPI is running on port 8000.');
     } finally {
+      console.info('[loadData] Completed in ms', Math.round(performance.now() - startedAt));
       setLoading(false);
     }
   }, [selectedClient]);
@@ -110,11 +122,45 @@ export default function App() {
     return getSimilarClients(selectedClient, candidates, statsMap);
   }, [data, selectedClient]);
 
-  // 3. Cluster Map (Computed on data load)
-  const clusterMap = useMemo(() => {
-      if(!data) return undefined;
-      return performClustering(data.clients, data.transactions, data.products);
-  }, [data]);
+  // 3. Cluster Map (async to avoid blocking initial render)
+  useEffect(() => {
+    if (!data) {
+      setClusterMap(undefined);
+      return;
+    }
+    const shouldCluster = activeTab === 'TOWER' || recoMode === 'CLUSTER';
+    if (!shouldCluster) {
+      return;
+    }
+
+    let cancelled = false;
+    const start = performance.now();
+    console.info('[cluster] Starting clustering', {
+      clients: data.clients.length,
+      transactions: data.transactions.length,
+      products: data.products.length,
+    });
+
+    const timer = window.setTimeout(() => {
+      try {
+        const map = performClustering(data.clients, data.transactions, data.products);
+        if (cancelled) return;
+        setClusterMap(map);
+        console.info('[cluster] Completed in ms', Math.round(performance.now() - start), {
+          clusteredClients: map.size,
+        });
+      } catch (e) {
+        if (cancelled) return;
+        console.error('[cluster] Failed; continuing without cluster mode', e);
+        setClusterMap(undefined);
+      }
+    }, 0);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [data, activeTab, recoMode]);
 
   // 4. Generate Recommendations whenever dependencies change
   useEffect(() => {
@@ -259,7 +305,7 @@ export default function App() {
     }
   };
 
-  if (loading) return <div className="flex h-screen items-center justify-center text-slate-500">Initializing Control Tower...</div>;
+  if (loading) return <div className="flex h-screen items-center justify-center text-slate-500">{loadingMessage}</div>;
   if (error) return <div className="flex h-screen items-center justify-center text-red-600">{error}</div>;
   if (!data) return <div className="flex h-screen items-center justify-center text-slate-500">No data available.</div>;
 
@@ -347,13 +393,14 @@ export default function App() {
                 events={events}
                 onDeploy={handleDeploy}
                 similarClients={similarClients}
-                recoMode={recoMode}
-                setRecoMode={setRecoMode}
-                stocks={data.stocks}
-                transactions={data.transactions}
-                products={data.products}
-             />
-         )}
+                 recoMode={recoMode}
+                 setRecoMode={setRecoMode}
+                 stocks={data.stocks}
+                 transactions={data.transactions}
+                 products={data.products}
+                 clusterMap={clusterMap}
+              />
+          )}
 
          {activeTab === 'SIMULATION' && (
              <SimulationWindow 

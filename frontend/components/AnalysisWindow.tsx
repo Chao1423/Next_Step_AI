@@ -7,18 +7,14 @@ import {
   ComposedChart,
   Legend,
   Line,
-  LineChart,
   ReferenceLine,
   ResponsiveContainer,
-  Scatter,
-  ScatterChart,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertTriangle, Briefcase, Clock, Filter, Grid, Target } from 'lucide-react';
-import { Client, Country, Product, Stock, Transaction, ClientSegment } from '../types';
-import { getReferenceDate } from '../services/engine';
+import { AlertTriangle, Briefcase, Clock, Filter, Grid, Loader2, Target } from 'lucide-react';
+import { Client, ClientSegment, Country, Product, Stock, Transaction } from '../types';
 import {
   AnalysisChartsResponse,
   AnalysisKpisResponse,
@@ -46,15 +42,91 @@ const UnavailableChart: React.FC = () => (
   </div>
 );
 
+const cardClass = 'bg-white rounded-lg border border-slate-200 shadow-sm p-4 h-72';
+const ANALYSIS_REFRESH_MS = 60000;
+const ANALYSIS_CACHE_TTL_MS = 60000;
+const TIME_RANGES: Array<30 | 90 | 180> = [30, 90, 180];
+
+type CachedValue<T> = { value: T; updatedAt: number };
+const analysisKpiCache = new Map<string, CachedValue<AnalysisKpisResponse>>();
+const analysisChartCache = new Map<string, CachedValue<AnalysisChartsResponse>>();
+const kpiInFlight = new Map<string, Promise<AnalysisKpisResponse>>();
+const chartsInFlight = new Map<string, Promise<AnalysisChartsResponse>>();
+
+const makeScopeKey = (days: 30 | 90 | 180, country: string, segment: string) =>
+  `${days}|${country}|${segment}`;
+
+const isFresh = <T,>(entry: CachedValue<T> | undefined) =>
+  !!entry && Date.now() - entry.updatedAt <= ANALYSIS_CACHE_TTL_MS;
+
+const loadKpis = async (
+  days: 30 | 90 | 180,
+  country: string,
+  segment: string,
+  forceRefresh = false,
+  cacheFirst = false
+): Promise<AnalysisKpisResponse> => {
+  const key = makeScopeKey(days, country, segment);
+  const cached = analysisKpiCache.get(key);
+  if (!forceRefresh && cached && (cacheFirst || isFresh(cached))) return cached.value;
+  const inFlight = kpiInFlight.get(key);
+  if (inFlight) return inFlight;
+
+  const request = fetchAnalysisKpis(days, country, segment)
+    .then((data) => {
+      analysisKpiCache.set(key, { value: data, updatedAt: Date.now() });
+      return data;
+    })
+    .finally(() => {
+      kpiInFlight.delete(key);
+    });
+
+  kpiInFlight.set(key, request);
+  return request;
+};
+
+const loadCharts = async (
+  days: 30 | 90 | 180,
+  country: string,
+  segment: string,
+  forceRefresh = false,
+  cacheFirst = false
+): Promise<AnalysisChartsResponse> => {
+  const key = makeScopeKey(days, country, segment);
+  const cached = analysisChartCache.get(key);
+  if (!forceRefresh && cached && (cacheFirst || isFresh(cached))) return cached.value;
+  const inFlight = chartsInFlight.get(key);
+  if (inFlight) return inFlight;
+
+  const request = fetchAnalysisCharts(days, country, segment)
+    .then((data) => {
+      analysisChartCache.set(key, { value: data, updatedAt: Date.now() });
+      return data;
+    })
+    .finally(() => {
+      chartsInFlight.delete(key);
+    });
+
+  chartsInFlight.set(key, request);
+  return request;
+};
+
+const preloadFilterScopes = (country: string, segment: string) => {
+  TIME_RANGES.forEach((days) => {
+    void loadKpis(days, country, segment).catch(() => undefined);
+    void loadCharts(days, country, segment).catch(() => undefined);
+  });
+};
+
 export const AnalysisWindow: React.FC<AnalysisWindowProps> = ({
   clients,
-  products,
-  stocks,
-  transactions,
+  products: _products,
+  stocks: _stocks,
+  transactions: _transactions,
   selectedCountry,
   setCountry,
-  baselineComparison,
-  personalizedComparison,
+  baselineComparison: _baselineComparison,
+  personalizedComparison: _personalizedComparison,
 }) => {
   const [selectedSegment, setSelectedSegment] = useState<ClientSegment | 'ALL'>('ALL');
   const [timeRange, setTimeRange] = useState<30 | 90 | 180>(90);
@@ -62,217 +134,85 @@ export const AnalysisWindow: React.FC<AnalysisWindowProps> = ({
   const [dbCharts, setDbCharts] = useState<AnalysisChartsResponse | null>(null);
   const [kpiError, setKpiError] = useState('');
   const [chartsError, setChartsError] = useState('');
+  const [isScopeLoading, setIsScopeLoading] = useState(false);
+  const scopeCountry = selectedCountry === 'ALL' ? 'ALL' : selectedCountry;
+  const scopeSegment = selectedSegment === 'ALL' ? 'ALL' : selectedSegment;
+  const scopeKey = makeScopeKey(timeRange, scopeCountry, scopeSegment);
 
   const countryOptions = useMemo(() => {
     const set = new Set(clients.map((c) => c.ClientCountry));
     return Array.from(set).sort();
   }, [clients]);
 
-  const productById = useMemo(() => {
-    const map = new Map<string, Product>();
-    products.forEach((p) => map.set(p.ProductID, p));
-    return map;
-  }, [products]);
-
-  const clientById = useMemo(() => {
-    const map = new Map<string, Client>();
-    clients.forEach((c) => map.set(c.ClientID, c));
-    return map;
-  }, [clients]);
-
-  const refDate = useMemo(() => getReferenceDate(transactions), [transactions]);
-  const startDate = useMemo(
-    () => new Date(refDate.getTime() - timeRange * 24 * 3600 * 1000),
-    [refDate, timeRange]
-  );
-
-  const filteredClients = useMemo(() => {
-    return clients.filter((c) => {
-      if (selectedCountry !== 'ALL' && c.ClientCountry !== selectedCountry) return false;
-      if (selectedSegment !== 'ALL' && c.ClientSegment !== selectedSegment) return false;
-      return true;
-    });
-  }, [clients, selectedCountry, selectedSegment]);
-
-  const filteredClientIdSet = useMemo(() => new Set(filteredClients.map((c) => c.ClientID)), [filteredClients]);
-
-  const allClientTransactions = useMemo(
-    () => transactions.filter((t) => filteredClientIdSet.has(t.ClientID)),
-    [transactions, filteredClientIdSet]
-  );
-
-  const windowTransactions = useMemo(
-    () => allClientTransactions.filter((t) => new Date(t.Date) >= startDate),
-    [allClientTransactions, startDate]
-  );
-
-  const txByClient = useMemo(() => {
-    const map = new Map<string, Transaction[]>();
-    allClientTransactions.forEach((tx) => {
-      const prev = map.get(tx.ClientID);
-      if (prev) prev.push(tx);
-      else map.set(tx.ClientID, [tx]);
-    });
-    map.forEach((arr) => arr.sort((a, b) => new Date(a.Date).getTime() - new Date(b.Date).getTime()));
-    return map;
-  }, [allClientTransactions]);
-
-  const revenueFromTx = (tx: Transaction) => {
-    if (typeof tx.SalesNetAmountEuro === 'number') return tx.SalesNetAmountEuro;
-    const p = productById.get(tx.ProductID);
-    const qty = typeof tx.Quantity === 'number' ? tx.Quantity : 1;
-    return p ? p.Price * qty : 0;
-  };
-
-  const monthlyRevenue = useMemo(() => {
-    const monthMap = new Map<string, number>();
-    windowTransactions.forEach((tx) => {
-      const d = new Date(tx.Date);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-      monthMap.set(key, (monthMap.get(key) || 0) + revenueFromTx(tx));
-    });
-    return Array.from(monthMap.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .slice(-12)
-      .map(([name, value]) => ({ name, value: Math.round(value) }));
-  }, [windowTransactions]);
-
-  const seasonalityDataLocal = useMemo(() => {
-    const counts = Array(7).fill(0);
-    windowTransactions.forEach((tx) => {
-      counts[new Date(tx.Date).getDay()] += 1;
-    });
-    const labels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    return [1, 2, 3, 4, 5, 6, 0].map((i) => ({ name: labels[i], value: counts[i] }));
-  }, [windowTransactions]);
-
-  const stockoutByCountryLocal = useMemo(() => {
-    return countryOptions.map((country) => {
-      const rows = stocks.filter((s) => s.StoreCountry === country);
-      const oos = rows.filter((s) => s.Quantity === 0).length;
-      const rate = rows.length ? (oos / rows.length) * 100 : 0;
-      return { name: country, rate: Math.round(rate) };
-    });
-  }, [stocks, countryOptions]);
-
-  const categoryRevenue = useMemo(() => {
-    const map = new Map<string, number>();
-    windowTransactions.forEach((tx) => {
-      const p = productById.get(tx.ProductID);
-      if (!p) return;
-      map.set(p.Category, (map.get(p.Category) || 0) + revenueFromTx(tx));
-    });
-    return Array.from(map.entries())
-      .map(([name, value]) => ({ name, value: Math.round(value) }))
-      .sort((a, b) => b.value - a.value)
-      .slice(0, 8);
-  }, [windowTransactions, productById]);
-
-  const strategicSegmentsLocal = useMemo(() => {
-    const values = filteredClients.map((c) => {
-      const cTx = txByClient.get(c.ClientID) || [];
-      const spend = cTx.reduce((s, tx) => s + revenueFromTx(tx), 0);
-      const freq = cTx.length;
-      const last = cTx.length ? new Date(cTx[cTx.length - 1].Date) : null;
-      const recency = last ? (refDate.getTime() - last.getTime()) / (1000 * 3600 * 24) : 999;
-      return { spend, freq, recency };
-    });
-
-    const spendMedian = values.length
-      ? [...values].sort((a, b) => a.spend - b.spend)[Math.floor(values.length / 2)].spend
-      : 0;
-
-    let cashRockets = 0;
-    let hiddenTreasures = 0;
-    let newbies = 0;
-    let general = 0;
-
-    filteredClients.forEach((c) => {
-      const cTx = txByClient.get(c.ClientID) || [];
-      const spend = cTx.reduce((s, tx) => s + revenueFromTx(tx), 0);
-      const last = cTx.length ? new Date(cTx[cTx.length - 1].Date) : null;
-      const recency = last ? (refDate.getTime() - last.getTime()) / (1000 * 3600 * 24) : 999;
-
-      if (cTx.length < 2) newbies += 1;
-      else if (spend >= spendMedian && recency <= 90) cashRockets += 1;
-      else if (spend >= spendMedian) hiddenTreasures += 1;
-      else general += 1;
-    });
-
-    return [
-      { name: 'Cash Rockets', count: cashRockets, fill: '#10b981' },
-      { name: 'Hidden Treasures', count: hiddenTreasures, fill: '#f59e0b' },
-      { name: 'Newbies', count: newbies, fill: '#3b82f6' },
-      { name: 'General', count: general, fill: '#94a3b8' },
-    ];
-  }, [filteredClients, txByClient, refDate]);
-
-  const repurchaseHistogramLocal = useMemo(() => {
-    const bins = [
-      { name: '0-30d', count: 0 },
-      { name: '31-60d', count: 0 },
-      { name: '61-90d', count: 0 },
-      { name: '90d+', count: 0 },
-    ];
-
-    filteredClients.forEach((c) => {
-      const cTx = txByClient.get(c.ClientID) || [];
-      for (let i = 1; i < cTx.length; i++) {
-        const delta =
-          (new Date(cTx[i].Date).getTime() - new Date(cTx[i - 1].Date).getTime()) / (1000 * 3600 * 24);
-        if (delta <= 30) bins[0].count += 1;
-        else if (delta <= 60) bins[1].count += 1;
-        else if (delta <= 90) bins[2].count += 1;
-        else bins[3].count += 1;
-      }
-    });
-
-    return bins;
-  }, [filteredClients, txByClient]);
+  // Preload the three default pages once for Global + All Segments.
+  useEffect(() => {
+    preloadFilterScopes('ALL', 'ALL');
+  }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    setDbKpis(null);
-    setKpiError('');
-    fetchAnalysisKpis(
-      timeRange,
-      selectedCountry === 'ALL' ? 'ALL' : selectedCountry,
-      selectedSegment === 'ALL' ? 'ALL' : selectedSegment,
-      controller.signal
-    )
-      .then((data) => {
-        setDbKpis(data);
+    let active = true;
+    const cachedKpi = analysisKpiCache.get(scopeKey);
+    const cachedCharts = analysisChartCache.get(scopeKey);
+    const hasImmediateData = !!cachedKpi && !!cachedCharts;
+    setIsScopeLoading(!hasImmediateData);
+
+    if (cachedKpi) {
+      setDbKpis(cachedKpi.value);
+      setKpiError('');
+    }
+    if (cachedCharts) {
+      setDbCharts(cachedCharts.value);
+      setChartsError('');
+    }
+
+    void Promise.all([
+      loadKpis(timeRange, scopeCountry, scopeSegment, false, true),
+      loadCharts(timeRange, scopeCountry, scopeSegment, false, true),
+    ])
+      .then(([kpiData, chartData]) => {
+        if (!active) return;
+        setDbKpis(kpiData);
+        setDbCharts(chartData);
         setKpiError('');
-      })
-      .catch(() => {
-        if (controller.signal.aborted) return;
-        setDbKpis(null);
-        setKpiError('KPI service unavailable');
-      });
-    return () => controller.abort();
-  }, [timeRange, selectedCountry, selectedSegment]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setDbCharts(null);
-    setChartsError('');
-    fetchAnalysisCharts(
-      timeRange,
-      selectedCountry === 'ALL' ? 'ALL' : selectedCountry,
-      selectedSegment === 'ALL' ? 'ALL' : selectedSegment,
-      controller.signal
-    )
-      .then((data) => {
-        setDbCharts(data);
         setChartsError('');
+        setIsScopeLoading(false);
       })
       .catch(() => {
-        if (controller.signal.aborted) return;
-        setDbCharts(null);
-        setChartsError('Chart data service unavailable');
+        if (!active) return;
+        if (!cachedKpi) setKpiError('KPI service unavailable');
+        if (!cachedCharts) setChartsError('Chart data service unavailable');
+        setIsScopeLoading(false);
       });
-    return () => controller.abort();
-  }, [timeRange, selectedCountry, selectedSegment]);
+
+    const intervalId = window.setInterval(() => {
+      loadKpis(timeRange, scopeCountry, scopeSegment, true)
+        .then((data) => {
+          if (!active) return;
+          setDbKpis(data);
+          setKpiError('');
+        })
+        .catch(() => undefined);
+
+      loadCharts(timeRange, scopeCountry, scopeSegment, true)
+        .then((data) => {
+          if (!active) return;
+          setDbCharts(data);
+          setChartsError('');
+        })
+        .catch(() => undefined);
+    }, ANALYSIS_REFRESH_MS);
+
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+    };
+  }, [scopeKey, timeRange, scopeCountry, scopeSegment]);
+
+  // For non-default filters, preload all 30/90/180 pages once per filter scope change.
+  useEffect(() => {
+    if (scopeCountry === 'ALL' && scopeSegment === 'ALL') return;
+    preloadFilterScopes(scopeCountry, scopeSegment);
+  }, [scopeCountry, scopeSegment]);
 
   const hasKpiData = dbKpis !== null;
   const revenueValue = dbKpis?.revenue_current ?? null;
@@ -282,384 +222,379 @@ export const AnalysisWindow: React.FC<AnalysisWindowProps> = ({
   const repeatRateValue = dbKpis?.repeat_rate ?? null;
   const stockAlertsValue = dbKpis?.stock_alerts ?? null;
   const transactionsCurrentValue = dbKpis?.transactions_current ?? null;
+
   const uiCountryOptions = dbCharts?.country_options ?? countryOptions;
-  const uiSegmentOptions = dbCharts?.segment_options ?? ['LOYAL', 'TOP', 'PROSPECT', 'INACTIVE_1Y'];
-  const qiniData = dbCharts?.qini_curve ?? [];
-  const seasonalityData = dbCharts?.seasonality ?? [];
-  const stockoutByCountry = dbCharts?.stockout_rate ?? [];
-  const aiDrivers = dbCharts?.ai_drivers ?? [];
-  const strategicSegments = dbCharts?.strategic_client_potential ?? [];
-  const repurchaseHistogram = dbCharts?.repurchase_cycle ?? [];
-  const transitionMatrix = dbCharts?.category_transition ?? { categories: [], matrix: [] };
+  const uiSegmentOptions = dbCharts?.segment_options ?? ['LOYAL', 'VIP', 'PROSPECT', 'INACTIVE_1Y'];
 
-  const transitionMatrixLocal = useMemo(() => {
-    const categories = Array.from(new Set(products.map((p) => p.Category))).sort();
-    const matrix: Array<{ from: string; to: string; prob: number }> = [];
-    if (!categories.length) return { categories: [], matrix };
+  const revenueConcentration = dbCharts?.revenue_concentration ?? [];
+  const repurchaseTiming = dbCharts?.repurchase_timing ?? [];
+  const loyaltyChurnBalance = dbCharts?.loyalty_churn_balance ?? [];
+  const categoryPreference = dbCharts?.category_preference ?? [];
+  const transitionMatrix = dbCharts?.next_purchase_transition ?? { categories: [], matrix: [] };
+  const stockImpact = dbCharts?.stock_impact_conversion ?? [];
+  const valueRisk = dbCharts?.value_risk_opportunity ?? [];
+  const actionInsight = dbCharts?.action_insight ?? 'Action insight unavailable for current scope.';
 
-    const counts: Record<string, Record<string, number>> = {};
-    categories.forEach((from) => {
-      counts[from] = {} as Record<string, number>;
-      categories.forEach((to) => {
-        counts[from][to] = 0;
-      });
+  const transitionLookup = useMemo(() => {
+    const map = new Map<string, number>();
+    transitionMatrix.matrix.forEach((cell) => {
+      map.set(`${cell.from}__${cell.to}`, cell.prob);
     });
+    return map;
+  }, [transitionMatrix.matrix]);
 
-    filteredClients.forEach((c) => {
-      const cTx = txByClient.get(c.ClientID) || [];
-      for (let i = 0; i < cTx.length - 1; i++) {
-        const p1 = productById.get(cTx[i].ProductID);
-        const p2 = productById.get(cTx[i + 1].ProductID);
-        if (!p1 || !p2) continue;
-        if (counts[p1.Category] && counts[p1.Category][p2.Category] !== undefined) {
-          counts[p1.Category][p2.Category] += 1;
-        }
-      }
-    });
-
-    categories.forEach((from) => {
-      const rowSum = Object.values(counts[from]).reduce((a, b) => a + b, 0);
-      categories.forEach((to) => {
-        const prob = rowSum > 0 ? (counts[from][to] || 0) / rowSum : 0;
-        matrix.push({ from, to, prob });
-      });
-    });
-
-    return { categories, matrix };
-  }, [filteredClients, txByClient, productById, products]);
-
-  const gainCurveLocal = useMemo(() => {
-    const clientsWithScore = filteredClients.map((c) => {
-      const cTx = txByClient.get(c.ClientID) || [];
-      const value = cTx.reduce((s, tx) => s + revenueFromTx(tx), 0);
-      return { id: c.ClientID, value };
-    });
-
-    clientsWithScore.sort((a, b) => b.value - a.value);
-    const total = clientsWithScore.length || 1;
-    const avg = clientsWithScore.reduce((s, c) => s + c.value, 0) / total;
-
-    const points: Array<{ name: string; model: number; random: number }> = [];
-    for (let i = 0; i <= 10; i++) {
-      const pct = i * 10;
-      const count = Math.floor((pct / 100) * total);
-      const model = clientsWithScore.slice(0, count).reduce((s, c) => s + c.value, 0);
-      const random = count * avg;
-      points.push({ name: `${pct}%`, model: Math.round(model), random: Math.round(random) });
-    }
-    return points;
-  }, [filteredClients, txByClient]);
-
-  const hasGainCurveData = qiniData.some((d) => d.model > 0 || d.random > 0);
-  const hasSeasonalityData = seasonalityData.some((d) => d.value > 0);
-  const hasStockoutData = stockoutByCountry.length > 0;
-  const hasAIDriversData = aiDrivers.some((d) => d.value !== 0);
-  const hasStrategicSegmentData = strategicSegments.some((d) => d.count > 0);
-  const hasRepurchaseData = repurchaseHistogram.some((d) => d.count > 0);
+  const hasRevenueConcentration = revenueConcentration.some((d) => d.share_pct > 0 || d.cumulative_pct > 0);
+  const hasRepurchaseTiming = repurchaseTiming.some((d) => d.count > 0);
+  const hasLoyaltyChurn = loyaltyChurnBalance.some((d) => d.count > 0);
+  const hasCategoryPreference = categoryPreference.some((d) => d.share_pct > 0);
   const hasTransitionData =
     transitionMatrix.categories.length > 0 && transitionMatrix.matrix.some((cell) => cell.prob > 0);
+  const hasStockImpact = stockImpact.some((d) => d.tx_count > 0 || d.buyers_per_sku > 0);
+  const hasValueRisk = valueRisk.some((d) => d.value > 0);
 
   return (
-    <div className="p-6 space-y-6 bg-slate-50 min-h-full font-sans text-slate-800">
-      <div className="flex flex-col gap-6">
-        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center">
-          <div>
-            <h2 className="text-2xl font-bold text-slate-900 flex items-center gap-2">
-              <Briefcase className="text-blue-600" /> Executive Value Dashboard
-            </h2>
-            <p className="text-xs text-slate-500 mt-1">Database-backed analytics view (7 charts).</p>
-          </div>
+    <div className="bg-slate-50 min-h-full text-slate-800 relative">
+      {isScopeLoading && (
+        <>
 
-          <div className="flex gap-3 mt-4 lg:mt-0">
-            <div className="bg-white p-1 rounded-lg border border-slate-200 shadow-sm flex items-center">
-              <Clock size={14} className="text-slate-400 ml-2 mr-2" />
-              <div className="flex bg-slate-100 rounded p-0.5">
-                {[30, 90, 180].map((days) => (
-                  <button
-                    key={days}
-                    onClick={() => setTimeRange(days as 30 | 90 | 180)}
-                    className={`px-3 py-1 text-[10px] font-bold rounded transition-all ${
-                      timeRange === days ? 'bg-white shadow text-blue-700' : 'text-slate-500 hover:text-slate-700'
-                    }`}
+          <div className="absolute inset-0 z-20 bg-slate-900/20 backdrop-blur-[1px] pointer-events-none" />
+          <div className="sticky top-1/3 z-30 flex justify-center">
+            <div className="bg-white rounded-lg border border-slate-200 shadow-lg px-5 py-4 flex items-center gap-3">
+              <Loader2 size={16} className="animate-spin text-blue-600" />
+              <div>
+                <p className="text-sm font-semibold text-slate-800">
+                  Applying Filters...
+                </p>
+                <p className="text-xs text-slate-500">
+                  Loading KPI and chart data for selected scope.
+                </p>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+
+      <div className="sticky top-0 z-20 bg-slate-50/95 backdrop-blur border-b border-slate-200">
+        <div className="p-6 space-y-4">
+          <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
+            <div>
+              <h2 className="text-2xl font-bold text-slate-900 flex items-center gap-2">
+                <Briefcase className="text-blue-600" /> Executive Value Dashboard
+              </h2>
+              <p className="text-xs text-slate-500 mt-1">Filter-safe analytics view (7 invariant charts).</p>
+            </div>
+
+            <div className="flex flex-wrap gap-3">
+              <div className="bg-white p-1 rounded-lg border border-slate-200 shadow-sm flex items-center">
+                <Clock size={14} className="text-slate-400 ml-2 mr-2" />
+                <div className="flex bg-slate-100 rounded p-0.5">
+                  {[30, 90, 180].map((days) => (
+                    <button
+                      key={days}
+                      onClick={() => setTimeRange(days as 30 | 90 | 180)}
+                      disabled={isScopeLoading}
+                      className={`px-3 py-1 text-[10px] font-bold rounded transition-all ${
+                        timeRange === days ? 'bg-white shadow text-blue-700' : 'text-slate-500 hover:text-slate-700'
+                      } ${isScopeLoading ? 'opacity-60 cursor-not-allowed' : ''}`}
+                    >
+                      {days}d
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex gap-3 bg-white p-2 rounded-lg border border-slate-200 shadow-sm">
+                <div className="flex items-center gap-2 px-3 border-r border-slate-100">
+                  <Filter size={14} className="text-slate-400" />
+                  <select
+                    className="bg-transparent text-xs font-bold outline-none cursor-pointer"
+                    value={selectedCountry}
+                    onChange={(e) => setCountry(e.target.value as Country | 'ALL')}
+                    disabled={isScopeLoading}
                   >
-                    {days}d
-                  </button>
-                ))}
-              </div>
-            </div>
+                    <option value="ALL">Global Region</option>
+                    {uiCountryOptions.map((country) => (
+                      <option key={country} value={country}>
+                        {country}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-            <div className="flex gap-3 bg-white p-2 rounded-lg border border-slate-200 shadow-sm">
-              <div className="flex items-center gap-2 px-3 border-r border-slate-100">
-                <Filter size={14} className="text-slate-400" />
-                <select
-                  className="bg-transparent text-xs font-bold outline-none cursor-pointer"
-                  value={selectedCountry}
-                  onChange={(e) => setCountry(e.target.value as Country | 'ALL')}
-                >
-                  <option value="ALL">Global Region</option>
-                  {uiCountryOptions.map((country) => (
-                    <option key={country} value={country}>
-                      {country}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="flex items-center gap-2 px-3">
-                <Target size={14} className="text-slate-400" />
-                <select
-                  className="bg-transparent text-xs font-bold outline-none cursor-pointer"
-                  value={selectedSegment}
-                  onChange={(e) => setSelectedSegment(e.target.value as ClientSegment | 'ALL')}
-                >
-                  <option value="ALL">All Segments</option>
-                  {uiSegmentOptions.map((seg) => (
-                    <option key={seg} value={seg}>
-                      {seg}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-          <div className="bg-white p-4 rounded-lg border border-slate-200 shadow-sm">
-            <div className="text-xs text-slate-500 font-bold uppercase">Revenue ({timeRange}d)</div>
-            <div className="text-3xl font-bold text-slate-900 mt-1 flex items-baseline gap-2">
-              {hasKpiData && revenueValue !== null ? (
-                <>
-                  {formatCurrency(revenueValue)}
-                  <span
-                    className={`text-lg font-bold ${
-                      (revenueChangePct || 0) >= 0 ? 'text-emerald-500' : 'text-red-500'
-                    }`}
+                <div className="flex items-center gap-2 px-3">
+                  <Target size={14} className="text-slate-400" />
+                  <select
+                    className="bg-transparent text-xs font-bold outline-none cursor-pointer"
+                    value={selectedSegment}
+                    onChange={(e) => setSelectedSegment(e.target.value as ClientSegment | 'ALL')}
+                    disabled={isScopeLoading}
                   >
-                    {(revenueChangePct || 0) >= 0 ? '+' : ''}
-                    {(revenueChangePct || 0).toFixed(1)}%
-                  </span>
-                </>
-              ) : (
-                <span className="text-slate-400">Loading...</span>
-              )}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-2">
-              {hasKpiData && revenuePrevious !== null && transactionsCurrentValue !== null
-                ? `vs previous ${timeRange}d (${formatCurrency(revenuePrevious)}) • Transactions: ${transactionsCurrentValue}`
-                : 'No KPI data for current scope'}
+                    <option value="ALL">All Segments</option>
+                    {uiSegmentOptions.map((seg) => (
+                      <option key={seg} value={seg}>
+                        {seg}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
             </div>
           </div>
 
-          <div className="bg-white p-4 rounded-lg border border-slate-200 shadow-sm">
-            <div className="text-xs text-slate-500 font-bold uppercase">Churn Rate</div>
-            <div className="text-3xl font-bold text-pink-600 mt-1">
-              {hasKpiData && churnRateValue !== null ? `${churnRateValue.toFixed(1)}%` : 'Loading...'}
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div className="bg-white p-4 rounded-lg border border-slate-200 shadow-sm">
+              <div className="text-xs text-slate-500 font-bold uppercase">Revenue ({timeRange}d)</div>
+              <div className="text-3xl font-bold text-slate-900 mt-1 flex items-baseline gap-2">
+                {hasKpiData && revenueValue !== null ? (
+                  <>
+                    {formatCurrency(revenueValue)}
+                    <span
+                      className={`text-lg font-bold ${
+                        (revenueChangePct || 0) >= 0 ? 'text-emerald-500' : 'text-red-500'
+                      }`}
+                    >
+                      {(revenueChangePct || 0) >= 0 ? '+' : ''}
+                      {(revenueChangePct || 0).toFixed(1)}%
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-slate-400">Loading...</span>
+                )}
+              </div>
+              <div className="text-[10px] text-slate-400 mt-2">
+                {hasKpiData && revenuePrevious !== null && transactionsCurrentValue !== null
+                  ? `vs previous ${timeRange}d (${formatCurrency(revenuePrevious)}) • Transactions: ${transactionsCurrentValue}`
+                  : 'No KPI data for current scope'}
+              </div>
             </div>
-            <div className="text-[10px] text-slate-400 mt-2">
-              Inactive &gt;{dbKpis?.churn_threshold_days ?? 365} days
+
+            <div className="bg-white p-4 rounded-lg border border-slate-200 shadow-sm">
+              <div className="text-xs text-slate-500 font-bold uppercase">Churn Rate</div>
+              <div className="text-3xl font-bold text-pink-600 mt-1">
+                {hasKpiData && churnRateValue !== null ? `${churnRateValue.toFixed(1)}%` : 'Loading...'}
+              </div>
+              <div className="text-[10px] text-slate-400 mt-2">
+                Inactive &gt;{dbKpis?.churn_threshold_days ?? 365} days
+              </div>
+            </div>
+
+            <div className="bg-white p-4 rounded-lg border border-slate-200 shadow-sm">
+              <div className="text-xs text-slate-500 font-bold uppercase">Repeat Rate</div>
+              <div className="text-3xl font-bold text-green-600 mt-1">
+                {hasKpiData && repeatRateValue !== null ? `${repeatRateValue.toFixed(1)}%` : 'Loading...'}
+              </div>
+              <div className="text-[10px] text-slate-400 mt-2">Clients with &ge;2 purchases</div>
+            </div>
+
+            <div className="bg-white p-4 rounded-lg border border-slate-200 shadow-sm">
+              <div className="text-xs text-slate-500 font-bold uppercase">Stock Alerts</div>
+              <div className="text-3xl font-bold text-amber-600 mt-1">
+                {hasKpiData && stockAlertsValue !== null ? stockAlertsValue : 'Loading...'}
+              </div>
+              <div className="text-[10px] text-slate-400 mt-2">Zero-stock active products</div>
             </div>
           </div>
 
-          <div className="bg-white p-4 rounded-lg border border-slate-200 shadow-sm">
-            <div className="text-xs text-slate-500 font-bold uppercase">Repeat Rate</div>
-            <div className="text-3xl font-bold text-green-600 mt-1">
-              {hasKpiData && repeatRateValue !== null ? `${repeatRateValue.toFixed(1)}%` : 'Loading...'}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-2">Clients with &ge;2 purchases</div>
-          </div>
-
-          <div className="bg-white p-4 rounded-lg border border-slate-200 shadow-sm">
-            <div className="text-xs text-slate-500 font-bold uppercase">Stock Alerts</div>
-            <div className="text-3xl font-bold text-amber-600 mt-1">
-              {hasKpiData && stockAlertsValue !== null ? stockAlertsValue : 'Loading...'}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-2">Zero-stock active products</div>
-          </div>
-        </div>
-        {kpiError ? <p className="text-xs text-amber-600">{kpiError}</p> : null}
-        {chartsError ? <p className="text-xs text-amber-600">{chartsError}</p> : null}
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="bg-white rounded-lg border border-slate-200 shadow-sm p-4 h-64">
-          <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">1. Target Efficiency: Profit-Qini Curve</h3>
-          {hasGainCurveData ? (
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={qiniData}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="name" />
-                <YAxis />
-                <Tooltip />
-                <Legend />
-                <Line type="monotone" dataKey="model" stroke="#2563eb" strokeWidth={2} />
-                <Line type="monotone" dataKey="random" stroke="#94a3b8" strokeWidth={2} strokeDasharray="4 4" />
-              </LineChart>
-            </ResponsiveContainer>
-          ) : (
-            <UnavailableChart />
-          )}
-        </div>
-
-        <div className="bg-white rounded-lg border border-slate-200 shadow-sm p-4 h-64">
-          <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">2. Seasonality (Day of Week)</h3>
-          {hasSeasonalityData ? (
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={seasonalityData}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="name" />
-                <YAxis />
-                <Tooltip />
-                <Bar dataKey="value" fill="#0ea5e9" />
-              </BarChart>
-            </ResponsiveContainer>
-          ) : (
-            <UnavailableChart />
-          )}
-        </div>
-
-        <div className="bg-white rounded-lg border border-slate-200 shadow-sm p-4 h-64">
-          <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">3. Stockout Rate by Country</h3>
-          {hasStockoutData ? (
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={stockoutByCountry}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="name" />
-                <YAxis unit="%" />
-                <Tooltip />
-                <Bar dataKey="rate">
-                  {stockoutByCountry.map((entry, idx) => (
-                    <Cell key={idx} fill={entry.rate > 40 ? '#ef4444' : '#22c55e'} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          ) : (
-            <UnavailableChart />
-          )}
-        </div>
-
-        <div className="bg-white rounded-lg border border-slate-200 shadow-sm p-4 h-64">
-          <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">4. AI Drivers</h3>
-          {hasAIDriversData ? (
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={aiDrivers} layout="vertical">
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis type="number" />
-                <YAxis type="category" dataKey="name" />
-                <Tooltip />
-                <ReferenceLine x={0} stroke="#94a3b8" />
-                <Bar dataKey="value">
-                  {aiDrivers.map((entry, idx) => (
-                    <Cell key={idx} fill={entry.value >= 0 ? '#3b82f6' : '#ef4444'} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          ) : (
-            <UnavailableChart />
-          )}
-        </div>
-
-        <div className="bg-white rounded-lg border border-slate-200 shadow-sm p-4 h-64">
-          <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">5. Strategic Client Potential</h3>
-          {hasStrategicSegmentData ? (
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={strategicSegments}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="name" />
-                <YAxis />
-                <Tooltip />
-                <Bar dataKey="count">
-                  {strategicSegments.map((s, idx) => (
-                    <Cell key={idx} fill={s.fill} />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          ) : (
-            <UnavailableChart />
-          )}
-        </div>
-
-        <div className="bg-white rounded-lg border border-slate-200 shadow-sm p-4 h-64">
-          <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">6. Repurchase Cycle</h3>
-          {hasRepurchaseData ? (
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={repurchaseHistogram}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="name" />
-                <YAxis />
-                <Tooltip />
-                <Bar dataKey="count" fill="#14b8a6" />
-                <ReferenceLine y={0} stroke="#94a3b8" />
-              </BarChart>
-            </ResponsiveContainer>
-          ) : (
-            <UnavailableChart />
-          )}
+          {kpiError ? <p className="text-xs text-amber-600">{kpiError}</p> : null}
+          {chartsError ? <p className="text-xs text-amber-600">{chartsError}</p> : null}
         </div>
       </div>
 
-      <div className="bg-white rounded-lg border border-slate-200 shadow-sm p-4">
-        <h3 className="text-xs font-bold text-slate-700 uppercase mb-3 flex items-center gap-2">
-          <Grid size={14} /> 7. Category Transition (Next Buy) Matrix
-        </h3>
-        {!hasTransitionData ? (
-          <p className="text-xs text-slate-500">Unavailable</p>
-        ) : (
-          <div className="overflow-auto">
-            <table className="w-full text-[11px] border-collapse">
-              <thead>
-                <tr>
-                  <th className="p-2 text-left">From \ To</th>
-                  {transitionMatrix.categories.map((cat) => (
-                    <th key={cat} className="p-2 text-left">
-                      {cat}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {transitionMatrix.categories.map((from) => (
-                  <tr key={from}>
-                    <td className="p-2 font-bold">{from}</td>
-                    {transitionMatrix.categories.map((to) => {
-                      const cell = transitionMatrix.matrix.find((m) => m.from === from && m.to === to);
-                      const pct = cell ? Math.round(cell.prob * 100) : 0;
-                      const bg = pct > 40 ? 'bg-blue-200' : pct > 20 ? 'bg-blue-100' : pct > 0 ? 'bg-slate-100' : 'bg-white';
-                      return (
-                        <td key={`${from}-${to}`} className={`p-2 ${bg}`}>
-                          {pct}%
-                        </td>
-                      );
+      <div className="p-6 space-y-6">
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+          <div className={cardClass}>
+            <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">1. Revenue Concentration (Client Deciles)</h3>
+            {hasRevenueConcentration ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={revenueConcentration}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="name" />
+                  <YAxis yAxisId="left" tickFormatter={(value) => `${value}%`} />
+                  <YAxis yAxisId="right" orientation="right" domain={[0, 100]} tickFormatter={(value) => `${value}%`} />
+                  <Tooltip
+                    formatter={(value: number, name: string) => [`${Number(value).toFixed(1)}%`, name]}
+                    labelFormatter={(label) => `Decile ${label}`}
+                  />
+                  <Legend />
+                  <Bar yAxisId="left" dataKey="share_pct" name="Revenue Share" fill="#2563eb" />
+                  <Line yAxisId="right" type="monotone" dataKey="cumulative_pct" name="Cumulative" stroke="#0f172a" strokeWidth={2} dot={false} />
+                </ComposedChart>
+              </ResponsiveContainer>
+            ) : (
+              <UnavailableChart />
+            )}
+          </div>
+
+          <div className={cardClass}>
+            <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">2. Repurchase Timing (Interpurchase Days)</h3>
+            {hasRepurchaseTiming ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={repurchaseTiming}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="name" />
+                  <YAxis allowDecimals={false} />
+                  <Tooltip />
+                  <Bar dataKey="count" fill="#14b8a6" />
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <UnavailableChart />
+            )}
+          </div>
+
+          <div className={cardClass}>
+            <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">3. Loyalty vs Churn Balance</h3>
+            {hasLoyaltyChurn ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={loyaltyChurnBalance}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="name" />
+                  <YAxis allowDecimals={false} />
+                  <Tooltip />
+                  <Bar dataKey="count">
+                    {loyaltyChurnBalance.map((entry) => {
+                      const colorByName: Record<string, string> = {
+                        Loyal: '#10b981',
+                        Active: '#3b82f6',
+                        'At Risk': '#f59e0b',
+                        Churned: '#ef4444',
+                      };
+                      return <Cell key={entry.name} fill={colorByName[entry.name] || '#94a3b8'} />;
                     })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <UnavailableChart />
+            )}
           </div>
-        )}
-      </div>
 
-      <div className="bg-white rounded-lg border border-slate-200 shadow-sm p-4">
-        <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">Engine Summary</h3>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-          <div className="bg-slate-50 rounded p-3 border">
-            <div className="font-bold mb-1">Baseline</div>
-            <div>Coverage: {baselineComparison.coverage}%</div>
-            <div>Diversity: {baselineComparison.diversity}%</div>
-            <div>Safety: {baselineComparison.safety}%</div>
+          <div className={cardClass}>
+            <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">4. Category Preference Mix</h3>
+            {hasCategoryPreference ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={categoryPreference} layout="vertical" margin={{ left: 12, right: 12 }}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis type="number" tickFormatter={(value) => `${value}%`} />
+                  <YAxis type="category" dataKey="name" width={90} />
+                  <Tooltip formatter={(value: number, name: string) => (name === 'share_pct' ? `${Number(value).toFixed(1)}%` : value)} />
+                  <Bar dataKey="share_pct" fill="#7c3aed" />
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <UnavailableChart />
+            )}
           </div>
-          <div className="bg-slate-50 rounded p-3 border">
-            <div className="font-bold mb-1">Personalized</div>
-            <div>Coverage: {personalizedComparison.coverage}%</div>
-            <div>Diversity: {personalizedComparison.diversity}%</div>
-            <div>Safety: {personalizedComparison.safety}%</div>
+
+          <div className={`${cardClass} xl:col-span-2 h-[23rem]`}>
+            <h3 className="text-xs font-bold text-slate-700 uppercase mb-3 flex items-center gap-2">
+              <Grid size={14} /> 5. Next-Purchase Transitions
+            </h3>
+            {!hasTransitionData ? (
+              <UnavailableChart />
+            ) : (
+              <div className="overflow-auto h-[18rem]">
+                <table className="w-full text-[11px] border-collapse">
+                  <thead>
+                    <tr>
+                      <th className="p-2 text-left">From \ To</th>
+                      {transitionMatrix.categories.map((cat) => (
+                        <th key={cat} className="p-2 text-left">
+                          {cat}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {transitionMatrix.categories.map((from) => (
+                      <tr key={from}>
+                        <td className="p-2 font-bold">{from}</td>
+                        {transitionMatrix.categories.map((to) => {
+                          const prob = transitionLookup.get(`${from}__${to}`) || 0;
+                          const pct = Math.round(prob * 100);
+                          const bg =
+                            pct >= 40
+                              ? 'bg-blue-200'
+                              : pct >= 20
+                                ? 'bg-blue-100'
+                                : pct > 0
+                                  ? 'bg-slate-100'
+                                  : 'bg-white';
+                          return (
+                            <td key={`${from}-${to}`} className={`p-2 ${bg}`}>
+                              {pct > 0 ? `${pct}%` : '–'}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className={cardClass}>
+            <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">6. Stock Impact on Conversion (Proxy)</h3>
+            {hasStockImpact ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={stockImpact}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="name" />
+                  <YAxis yAxisId="left" allowDecimals={false} />
+                  <YAxis yAxisId="right" orientation="right" tickFormatter={(value) => `${value}%`} domain={[0, 100]} />
+                  <Tooltip
+                    formatter={(value: number, name: string) => {
+                      if (name === 'tx_share_pct') return [`${Number(value).toFixed(1)}%`, 'Transaction Share'];
+                      return [Number(value).toFixed(2), name === 'buyers_per_sku' ? 'Buyers/SKU' : name];
+                    }}
+                  />
+                  <Legend />
+                  <Bar yAxisId="left" dataKey="buyers_per_sku" name="Buyers/SKU" fill="#0ea5e9" />
+                  <Line yAxisId="right" type="monotone" dataKey="tx_share_pct" name="Transaction Share" stroke="#0f172a" strokeWidth={2} dot={{ r: 3 }} />
+                </ComposedChart>
+              </ResponsiveContainer>
+            ) : (
+              <UnavailableChart />
+            )}
+          </div>
+
+          <div className={cardClass}>
+            <h3 className="text-xs font-bold text-slate-700 uppercase mb-2">7. Value at Risk and Opportunity</h3>
+            {hasValueRisk ? (
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={valueRisk}>
+                  <CartesianGrid strokeDasharray="3 3" />
+                  <XAxis dataKey="name" />
+                  <YAxis tickFormatter={(value) => `${Math.round(Number(value) / 1000)}k`} />
+                  <Tooltip formatter={(value: number) => formatCurrency(Number(value))} />
+                  <ReferenceLine y={0} stroke="#94a3b8" />
+                  <Bar dataKey="value">
+                    {valueRisk.map((entry) => {
+                      const colorByName: Record<string, string> = {
+                        'Retained Value': '#10b981',
+                        'Value at Risk': '#ef4444',
+                        'Upside Opportunity': '#3b82f6',
+                      };
+                      return <Cell key={entry.name} fill={colorByName[entry.name] || '#94a3b8'} />;
+                    })}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            ) : (
+              <UnavailableChart />
+            )}
           </div>
         </div>
-        <div className="text-[10px] text-slate-500 mt-3 flex items-center gap-1">
-          <AlertTriangle size={12} /> All metrics are computed from loaded DB-backed API data in current scope.
+
+        <div className="bg-white rounded-lg border border-slate-200 shadow-sm p-4">
+          <h3 className="text-xs font-bold text-slate-700 uppercase mb-2 flex items-center gap-2">
+            <AlertTriangle size={14} className="text-amber-600" /> Recommended Action
+          </h3>
+          <p className="text-sm text-slate-700">{actionInsight}</p>
+          <p className="text-[11px] text-slate-500 mt-2">
+            Keep this action tied to the selected filters to support regional and segment-level decisions.
+          </p>
         </div>
       </div>
     </div>
